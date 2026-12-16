@@ -9,11 +9,34 @@ import AVFoundation
 import CoreAudio
 import os
 
-// A ring of stereo sound between two threads (see AudioRing.h), plus a signal for the reading thread.
+// Time marks for measuring the delay (see sound_marks_add in AudioRing.h): one thread adds, another reads.
+final class SoundMarks {
+    let marks: OpaquePointer
+    init() { marks = sound_marks_new()! }
+    deinit { sound_marks_free(marks) }
+
+    func add(_ position: Int64, _ seconds: Double) { sound_marks_add(marks, position, seconds) }
+    func time(_ position: Int64, rate: Double) -> Double { sound_marks_time(marks, position, rate) }
+    var newest: (position: Int64, seconds: Double)? {
+        var position: Int64 = 0, seconds = 0.0
+        return sound_marks_newest(marks, &position, &seconds) != 0 ? (position, seconds) : nil
+    }
+}
+
+// Core Audio's clock (host time) in seconds.
+let secondsPerHostTick: Double = {
+    var info = mach_timebase_info_data_t()
+    mach_timebase_info(&info)
+    return Double(info.numer) / Double(info.denom) / 1e9
+}()
+
+// A ring of stereo sound between two threads (see AudioRing.h), plus a signal for the reading thread, and time marks
+// for where the sound in it came from (positions as in audio_ring_write_position).
 final class SoundRing {
     let ring: OpaquePointer
     let wake = DispatchSemaphore(value: 0)
     let sampleRate: Double
+    let marks = SoundMarks()
     private let left: UnsafeMutablePointer<Float>
     private let right: UnsafeMutablePointer<Float>
     private static let scratch = 4096
@@ -34,9 +57,10 @@ final class SoundRing {
     var count: Int { Int(audio_ring_count(ring)) }
 
     // Called on Core Audio's sound thread with the grabbed sound: copies it in as left/right and wakes the reader.
-    // Makes no memory.
-    func write(_ buffers: UnsafeMutableAudioBufferListPointer) {
+    // grabbed: when its first frame was grabbed (seconds of Core Audio's clock). Makes no memory.
+    func write(_ buffers: UnsafeMutableAudioBufferListPointer, grabbed: Double) {
         guard let first = buffers.first, first.mNumberChannels > 0 else { return }
+        sound_marks_add(marks.marks, audio_ring_write_position(ring), grabbed)
         let total = Int(first.mDataByteSize) / (Int(first.mNumberChannels) * MemoryLayout<Float>.size)
         var done = 0
         while done < total {
@@ -157,6 +181,9 @@ final class AdvancedPlayer: HearPlayer {
     private let worker: AdvancedWorker
     private var source: AVAudioSourceNode!
     private var stopped = false
+    // Where each piece the speakers or headphones took sits in the cushion's ring, and when they take it (see
+    // measureDelay).
+    private let played = SoundMarks()
 
     // recordSeconds > 0 (checks only): also keeps what is sent to the speakers, for `saveRecording`.
     // tone: bass and treble in dB (see setTone), autoEQ: Auto EQ (see setAutoEQ), so a rebuilt player keeps them.
@@ -176,12 +203,17 @@ final class AdvancedPlayer: HearPlayer {
         // The cushion before the speakers: like normal mode (starts at 50 ms, at most 150 ms).
         let ring = worker.output.ring
         let start = Int32(format.sampleRate * 0.05), most = Int32(format.sampleRate * 0.15)
-        // Runs on the speakers' sound thread: takes sound from the ring (or silence). Makes no memory.
-        source = AVAudioSourceNode(format: format) { _, _, frameCount, list -> OSStatus in
+        let marks = played.marks, tick = secondsPerHostTick
+        // Runs on the speakers' sound thread: takes sound from the ring (or silence). Makes no memory. While it plays
+        // from the ring, it marks which frame it took first and when the speakers or headphones take it (the time stamp).
+        source = AVAudioSourceNode(format: format) { _, time, frameCount, list -> OSStatus in
             let buffers = UnsafeMutableAudioBufferListPointer(list)
             guard let first = buffers.first?.mData?.assumingMemoryBound(to: Float.self) else { return noErr }
             let second = buffers.count > 1 ? buffers[1].mData?.assumingMemoryBound(to: Float.self) ?? first : first
             audio_ring_play(ring, first, second, Int32(frameCount), start, most)
+            if audio_ring_is_playing(ring) != 0, time.pointee.mFlags.contains(.hostTimeValid) {
+                sound_marks_add(marks, audio_ring_read_position(ring) - Int64(frameCount), Double(time.pointee.mHostTime) * tick)
+            }
             return noErr
         }
         guard useDevice(engine.outputNode.audioUnit!, device) else { throw Problem(message: "Could not play to \(deviceName(device)).") }
@@ -209,9 +241,10 @@ final class AdvancedPlayer: HearPlayer {
     var autoEQReadout: (auto: [Float], level: [Float]) { worker.processor.readAutoEQ() }
 
     // Not used live (the capture writes straight into the ring), but handy for tests.
-    func play(_ buffer: AVAudioPCMBuffer) {
+    func play(_ buffer: AVAudioPCMBuffer, grabbed: Double) {
         guard let data = buffer.floatChannelData else { return }
         let right = buffer.format.channelCount > 1 ? data[1] : data[0]
+        worker.input.marks.add(audio_ring_write_position(worker.input.ring), grabbed)
         audio_ring_write(worker.input.ring, data[0], right, Int32(buffer.frameLength))
         worker.input.wake.signal()
     }
@@ -236,10 +269,14 @@ final class AdvancedPlayer: HearPlayer {
     var dropouts: Int { Int(audio_ring_dropouts(worker.output.ring)) }
     var skips: Int { Int(audio_ring_skips(worker.output.ring)) }
 
-    var delays: (cushion: Double, shifter: Double, device: Double) {
-        let rate = format.sampleRate
-        let waiting = Double(worker.output.count + worker.input.count)
-        return (waiting / rate * 1000, Double(worker.processor.latencyFrames) / rate * 1000, outputLatency(device) * 1000)
+    var cushion: Double { Double(worker.output.count + worker.input.count) / format.sampleRate }
+
+    // The newest frame the speakers or headphones took: when they take it, less when it was grabbed (the worker marks
+    // that for each piece it puts in the cushion's ring).
+    func measureDelay() -> Double? {
+        guard let taken = played.newest else { return nil }
+        let grabbed = worker.output.marks.time(taken.position, rate: format.sampleRate)
+        return grabbed.isFinite ? taken.seconds - grabbed : nil
     }
 }
 
@@ -305,6 +342,7 @@ final class AdvancedWorker {
     private func run() {
         var current = wanted.withLock { $0 }
         let (inL, inR, outL, outR) = (scratch[0], scratch[1], scratch[2], scratch[3])
+        let latency = Int64(processor.latencyFrames), rate = input.sampleRate
         while keepGoing.withLock({ $0 }) {
             _ = input.wake.wait(timeout: .now() + .milliseconds(50))
             let value = wanted.withLock { $0 }
@@ -315,6 +353,7 @@ final class AdvancedWorker {
                 current = value
             }
             while true {
+                let from = audio_ring_read_position(input.ring)
                 let n = Int(audio_ring_read(input.ring, inL, inR, Int32(block)))
                 if n == 0 { break }
                 received += n
@@ -322,6 +361,8 @@ final class AdvancedWorker {
                 vDSP_maxmgv(inL, 1, &peak, vDSP_Length(n)); loudest = max(loudest, peak)
                 vDSP_maxmgv(inR, 1, &peak, vDSP_Length(n)); loudest = max(loudest, peak)
                 processor.process(inL, inR, outL, outR, n)
+                // What comes out is what went in `latency` frames earlier: mark when that was grabbed.
+                output.marks.add(audio_ring_write_position(output.ring), input.marks.time(from - latency, rate: rate))
                 audio_ring_write(output.ring, outL, outR, Int32(n))
                 vDSP_maxmgv(outL, 1, &peak, vDSP_Length(n)); outputLoudest = max(outputLoudest, peak)
                 if let record, recorded < record.capacity {

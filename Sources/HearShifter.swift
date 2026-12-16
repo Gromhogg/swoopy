@@ -13,8 +13,12 @@ final class Capture {
     private(set) var format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
     // Advanced processing: the sound goes into this ring instead of onSound (no memory is made on the sound thread).
     private(set) var ring: SoundRing?
+    // The delay the tap's private device reports for its input (its latency and its stream's), in seconds: time the
+    // sound spent before it got its time stamp. Usually 0.
+    private(set) var reportedDelay = 0.0
 
-    init(_ description: CATapDescription, advanced: Bool = false, onSound: @escaping (AVAudioPCMBuffer) -> Void) throws {
+    // onSound gets each piece of sound and when it was grabbed (see `grabbed` below).
+    init(_ description: CATapDescription, advanced: Bool = false, onSound: @escaping (AVAudioPCMBuffer, Double) -> Void) throws {
         self.description = description
         description.uuid = UUID()
         description.muteBehavior = .mutedWhenTapped
@@ -40,13 +44,24 @@ final class Capture {
         self.format = format
         let ring = advanced ? SoundRing(seconds: 2, sampleRate: format.sampleRate) : nil
         self.ring = ring
+        let scope = kAudioDevicePropertyScopeInput
+        var reported = Double(getValue(device, kAudioDevicePropertyLatency, scope, default: UInt32(0)))
+        if let stream = getArray(device, kAudioDevicePropertyStreams, scope, of: AudioStreamID.self).first {
+            reported += Double(getValue(stream, kAudioStreamPropertyLatency, default: UInt32(0)))
+        }
+        reportedDelay = reported / format.sampleRate
+        let tick = secondsPerHostTick, rate = format.sampleRate
 
         // Runs on Core Audio's sound thread: copy the sound into a left/right buffer and pass it on.
-        let status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, nil) { _, input, _, _, _ in
+        let status = AudioDeviceCreateIOProcIDWithBlock(&proc, device, nil) { now, input, inputTime, _, _ in
             let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
             guard let first = buffers.first, first.mNumberChannels > 0, first.mData != nil else { return }
-            if let ring { ring.write(buffers); return }
             let frames = Int(first.mDataByteSize) / (Int(first.mNumberChannels) * MemoryLayout<Float>.size)
+            // When this sound was grabbed from the app: Core Audio's time stamp for its first frame (just in case it
+            // has none, the time this round started, less the length of the sound).
+            let grabbed = inputTime.pointee.mFlags.contains(.hostTimeValid) ? Double(inputTime.pointee.mHostTime) * tick
+                : Double(now.pointee.mHostTime) * tick - Double(frames) / rate
+            if let ring { ring.write(buffers, grabbed: grabbed); return }
             guard frames > 0, let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else { return }
             copy.frameLength = AVAudioFrameCount(frames)
             var channel = 0
@@ -60,7 +75,7 @@ final class Capture {
                 channel += count
             }
             if channel == 1 { memcpy(copy.floatChannelData![1], copy.floatChannelData![0], frames * MemoryLayout<Float>.size) }
-            onSound(copy)
+            onSound(copy, grabbed)
         }
         guard status == noErr, AudioDeviceStart(device, proc) == noErr else {
             stop()
@@ -102,7 +117,8 @@ protocol HearPlayer: AnyObject {
     var isPlaying: Bool { get }
     var dropouts: Int { get }
     var skips: Int { get }
-    func play(_ buffer: AVAudioPCMBuffer)
+    // grabbed: when its first frame was grabbed from the app (seconds of Core Audio's clock).
+    func play(_ buffer: AVAudioPCMBuffer, grabbed: Double)
     func setHalfSteps(_ value: Float)
     func setTone(bass: Double, treble: Double)
     var tone: (bass: Double, treble: Double) { get }
@@ -111,8 +127,12 @@ protocol HearPlayer: AnyObject {
     // Auto EQ's live values (see AdvancedProcessor.readAutoEQ). Any thread.
     var autoEQReadout: (auto: [Float], level: [Float]) { get }
     func stop()
-    // Where the delay comes from, in milliseconds: the cushion, the pitch shifting, and the speakers or headphones.
-    var delays: (cushion: Double, shifter: Double, device: Double) { get }
+    // The time inside the Mac, in seconds: from when a piece of sound was grabbed from the app to when the speakers or
+    // headphones take that same piece, from Core Audio's time stamps at both ends (the newest piece they took). nil
+    // until it's measured. Only on audioQueue.
+    func measureDelay() -> Double?
+    // Sound waiting in the cushion, in seconds (for checks).
+    var cushion: Double { get }
 }
 
 // Bass ↔ Treble and Auto EQ for normal mode: Advanced processing's own stages without its pitch shifting, then a smooth
@@ -193,6 +213,17 @@ final class Player: HearPlayer {
     private let maxFrames: AVAudioFrameCount
     private var queuedFrames: AVAudioFrameCount = 0
     private var playing = false
+    // Measuring the delay (see measureDelay): each piece is followed from when it was grabbed, through Rubber Band
+    // and the tone stage, to where it sits in the player's own timeline ("player time": the frames it has played).
+    private let grabbedMarks = SoundMarks()  // by frame given to play
+    private let toneMarks = SoundMarks()     // by frame given to the tone stage
+    private let playerMarks = SoundMarks()   // by player time
+    private var grabbedFrames: Int64 = 0, toneFrames: Int64 = 0
+    private var rubberBandStart: Int64 = 0  // the frame given to play that Rubber Band started from at its last reset
+    private var waiting: [(frames: Int64, grabbed: Double)] = []  // scheduled while paused: placed when it plays
+    private var playerEnd: Int64 = 0         // the player time where the scheduled sound ends
+    private var renderFrames: Int64 = 512    // frames it plays each round (the speakers' buffer, at our rate)
+    private var lastDelay: Double?
     private(set) var received: AVAudioFrameCount = 0
     private(set) var loudest: Float = 0
     private(set) var dropouts = 0  // times the cushion ran dry (a tiny gap)
@@ -213,6 +244,7 @@ final class Player: HearPlayer {
         let options = Int32(RubberBandOptionProcessRealTime.rawValue | RubberBandOptionEngineFiner.rawValue | RubberBandOptionChannelsTogether.rawValue)
         shifter = rubberband_new(UInt32(format.sampleRate), format.channelCount, options, 1, pow(2, Double(halfSteps) / 12))
         if let shifter { rubberband_set_max_process_size(shifter, 1024) }
+        renderFrames = Self.renderFrames(device, rate: format.sampleRate)
 
         guard useDevice(engine.outputNode.audioUnit!, device) else { throw Problem(message: "Could not play to \(deviceName(device)).") }
         engine.attach(node)
@@ -233,6 +265,7 @@ final class Player: HearPlayer {
                 rubberband_reset(shifter)
                 originalFrames = 0
                 shiftedFrames = 0
+                rubberBandStart = grabbedFrames
             }
             rubberband_set_pitch_scale(shifter, pow(2, Double(value) / 12))
         }
@@ -279,13 +312,24 @@ final class Player: HearPlayer {
         return output
     }
 
-    func play(_ buffer: AVAudioPCMBuffer) {
+    func play(_ buffer: AVAudioPCMBuffer, grabbed: Double) {
         received += buffer.frameLength
         for ch in 0..<Int(buffer.format.channelCount) {
             let data = buffer.floatChannelData![ch]
             for i in 0..<Int(buffer.frameLength) { loudest = max(loudest, abs(data[i])) }
         }
+        let first = grabbedFrames, shiftedFrom = Int64(shiftedFrames)
+        grabbedMarks.add(first, grabbed)
+        grabbedFrames += Int64(buffer.frameLength)
         guard let shifted = shift(buffer) else { return }
+        // When the first frame of `shifted` was grabbed. Rubber Band's frame n carries what it was given as frame
+        // n - (start delay - start pad), the same line-up --render-file uses (before its first frame: its silent start).
+        var from = grabbed
+        if shifted !== buffer, let shifter {
+            let lineUp = Int64(rubberband_get_start_delay(shifter)) - Int64(rubberband_get_preferred_start_pad(shifter))
+            let source = rubberBandStart + shiftedFrom - lineUp
+            from = source >= rubberBandStart ? grabbedMarks.time(source, rate: format.sampleRate) : .nan
+        }
         if let toneProcessor, let data = shifted.floatChannelData {
             let right = shifted.format.channelCount > 1 ? data[1] : data[0]
             if shifted === buffer {
@@ -293,6 +337,10 @@ final class Player: HearPlayer {
             } else {
                 originalNow.withUnsafeBufferPointer { toneProcessor.process(data[0], right, original: $0.baseAddress, frames: Int(shifted.frameLength)) }
             }
+            // The tone stage hands back what it was given latencyFrames earlier.
+            toneMarks.add(toneFrames, from)
+            from = toneMarks.time(toneFrames - Int64(toneProcessor.latencyFrames), rate: format.sampleRate)
+            toneFrames += Int64(shifted.frameLength)
         }
         let frames = shifted.frameLength
         if queuedFrames + frames > maxFrames { skips += 1; return }  // falling behind: skip a bit to catch up
@@ -301,38 +349,74 @@ final class Player: HearPlayer {
             audioQueue.async {
                 guard let self else { return }
                 self.queuedFrames -= frames
-                if self.queuedFrames == 0 && self.playing { self.node.pause(); self.playing = false; self.dropouts += 1 }  // ran dry: refill cushion
+                if self.queuedFrames == 0 && self.playing { self.pausing(); self.node.pause(); self.playing = false; self.dropouts += 1 }  // ran dry: refill cushion
             }
         }
-        if !playing && queuedFrames >= startFrames { node.play(); playing = true }
+        place(Int64(frames), grabbed: from)
+        if !playing && queuedFrames >= startFrames { node.play(); playing = true; placeWaiting() }
     }
 
     var isPlaying: Bool { playing }
 
-    // Where the delay comes from, in milliseconds: the cushion, Rubber Band, and the speakers or headphones.
-    var timing: (cushion: Double, shifter: Double, device: Double) {
-        let rate = format.sampleRate
-        let shifterFrames = halfSteps != 0 && shifter != nil ? Double(rubberband_get_start_delay(shifter!)) : 0
-        return (Double(queuedFrames) / rate * 1000, shifterFrames / rate * 1000, outputLatency(device) * 1000)
+    var cushion: Double { Double(queuedFrames) / format.sampleRate }
+
+    // Puts a piece that was just scheduled on the player's timeline: right after the sound before it, or with the
+    // next round if that has run out. While paused it waits for play (placeWaiting).
+    private func place(_ frames: Int64, grabbed: Double) {
+        guard playing else { waiting.append((frames, grabbed)); return }
+        mark(max(playerEnd, nextRound() ?? playerEnd), frames, grabbed)
     }
 
-    var delays: (cushion: Double, shifter: Double, device: Double) {
-        let t = timing
-        // Rubber Band's real delay is about 110 ms at 48 kHz (its "start delay" alone undercounts it), plus the
-        // tone stage's 20 ms.
-        let tone = Double(toneProcessor?.latencyFrames ?? 0) / format.sampleRate * 1000
-        return (t.cushion, (t.shifter > 0 ? 110.0 : 0) + tone, t.device)
+    // Play resumes where it paused (player time 0 the first time), with what was scheduled meanwhile.
+    private func placeWaiting() {
+        renderFrames = Self.renderFrames(device, rate: format.sampleRate)
+        for piece in waiting { mark(playerEnd, piece.frames, piece.grabbed) }
+        waiting = []
+    }
+
+    // Just before a pause: the player time stops at the end of the round it played last.
+    private func pausing() {
+        if let next = nextRound() { playerEnd = max(playerEnd, next) }
+    }
+
+    private func mark(_ start: Int64, _ frames: Int64, _ grabbed: Double) {
+        playerMarks.add(start, grabbed)
+        playerMarks.add(start + frames, .nan)  // silence after it, unless more comes right after
+        playerEnd = start + frames
+    }
+
+    // The player time of the next round (nil while it isn't playing).
+    private func nextRound() -> Int64? {
+        guard let last = node.lastRenderTime, let time = node.playerTime(forNodeTime: last), time.isSampleTimeValid else { return nil }
+        return time.sampleTime + renderFrames
+    }
+
+    private static func renderFrames(_ device: AudioDeviceID, rate: Double) -> Int64 {
+        let frames = Double(getValue(device, kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyScopeOutput, default: UInt32(512)))
+        let deviceRate = nominalRate(device)
+        return Int64((frames * (deviceRate > 0 ? rate / deviceRate : 1)).rounded())
+    }
+
+    // The frame the player played last: when the speakers or headphones take it (the time stamp of that round), less
+    // when it was grabbed. Kept from the last time while it's paused or between pieces.
+    func measureDelay() -> Double? {
+        if playing, let last = node.lastRenderTime, let time = node.playerTime(forNodeTime: last), time.isSampleTimeValid,
+           let host = last.isHostTimeValid ? last.hostTime : engine.outputNode.lastRenderTime?.hostTime {
+            let grabbed = playerMarks.time(time.sampleTime, rate: format.sampleRate)
+            if grabbed.isFinite { lastDelay = Double(host) * secondsPerHostTick - grabbed }
+        }
+        return lastDelay
     }
 }
 
-// How long the speakers or headphones take to play sound we hand them (as macOS reports it; Bluetooth adds more).
-func outputLatency(_ device: AudioDeviceID) -> Double {
+// What the speakers or headphones report for themselves, in seconds: from when they take a piece of sound (the time
+// stamp at the end of measureDelay) until it comes out (their latency and their stream's). Their buffer and safety
+// offset aren't added: Core Audio's time stamp for the output already comes after both.
+func reportedOutputDelay(_ device: AudioDeviceID) -> Double {
     let scope = kAudioDevicePropertyScopeOutput
     let rate = nominalRate(device)
     guard rate > 0 else { return 0 }
     var frames = Double(getValue(device, kAudioDevicePropertyLatency, scope, default: UInt32(0)))
-    frames += Double(getValue(device, kAudioDevicePropertySafetyOffset, scope, default: UInt32(0)))
-    frames += Double(getValue(device, kAudioDevicePropertyBufferFrameSize, scope, default: UInt32(0)))
     if let stream = getArray(device, kAudioDevicePropertyStreams, scope, of: AudioStreamID.self).first {
         frames += Double(getValue(stream, kAudioStreamPropertyLatency, default: UInt32(0)))
     }
@@ -499,6 +583,7 @@ final class HearShifter {
         workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         workspaceObservers = []
         stopCapture()
+        lastDelay = nil
         setState(.off)
     }
 
@@ -528,25 +613,42 @@ final class HearShifter {
         audioQueue.sync { try? (player as? AdvancedPlayer)?.saveRecording(to: path) }
     }
 
+    // "delay 412 ms = tap 0 + inside 197 + Headphonez V3 215  (cushion 61 ms, dropouts 0, skips 0)  tone=…": the
+    // delay as the window shows it (see `delay`), and its parts.
     var timing: String {
         let tone = toneText
+        let tap = capture?.reportedDelay ?? 0
         return audioQueue.sync {
             guard let player else { return "no player" }
-            let t = player.delays
-            let name = player is AdvancedPlayer ? "advanced" : "shifter"
-            return String(format: "cushion %.0f ms + %@ %.0f ms + %@ %.0f ms = %.0f ms  (dropouts %d, skips %d)", t.cushion, name, t.shifter, deviceName(player.device), t.device, t.cushion + t.shifter + t.device, player.dropouts, player.skips) +
-                "  " + tone(player)
+            let inside = player.measureDelay(), device = reportedOutputDelay(player.device)
+            let measured = inside.map { String(format: "delay %.0f ms = tap %.0f + inside %.0f", (tap + $0 + device) * 1000, tap * 1000, $0 * 1000) }
+                ?? "delay not measured yet: tap \(Int(tap * 1000)) ms"
+            return measured + String(format: " + %@ %.0f  (cushion %.0f ms, dropouts %d, skips %d)", deviceName(player.device), device * 1000,
+                                     player.cushion * 1000, player.dropouts, player.skips) + "  " + tone(player)
         }
     }
 
-    // For the window: the delay from an app to the speakers or headphones (as macOS reports theirs), in seconds, as
-    // the cushion (it moves a little with each piece of sound) and the rest. nil while nothing plays.
-    var delay: (cushion: Double, rest: Double)? {
-        audioQueue.sync {
-            guard let t = player?.delays else { return nil }
-            return (t.cushion / 1000, (t.shifter + t.device) / 1000)
+    // For the window: the delay from an app to the speakers or headphones, in seconds. nil until it's measured.
+    // Where it starts, "the app played it": the moment macOS took that piece of sound from the app, which is the time
+    // stamp Core Audio gives it in the tap (Capture), plus any delay the tap reports for itself before that stamp
+    // (usually none). Whatever the app does before handing its sound to macOS can't be seen from here.
+    // Inside the Mac it's measured, not added up: from that time stamp to the time stamp of the moment the speakers or
+    // headphones take the same piece (measureDelay). That covers the grabbing, the cushion, the pitch shifting, the
+    // tone stage, and the output's buffer and safety offset. Then what the speakers or headphones report for
+    // themselves is added (reportedOutputDelay). A Bluetooth headset can take longer than it reports; that can't be
+    // measured here. nil while nothing plays; kept from the last player while a new one starts (other headphones, a
+    // switch, or past ±12), so the line doesn't blink.
+    var delay: Double? {
+        let tap = capture?.reportedDelay ?? 0
+        let (hasPlayer, measured): (Bool, Double?) = audioQueue.sync {
+            guard let player else { return (false, nil) }
+            return (true, player.measureDelay().map { tap + $0 + reportedOutputDelay(player.device) })
         }
+        guard hasPlayer else { return nil }
+        if let measured { lastDelay = measured }
+        return lastDelay
     }
+    private var lastDelay: Double?
 
     private func setState(_ new: HearState) {
         guard new != state else { return }
@@ -606,8 +708,8 @@ final class HearShifter {
             ? CATapDescription(stereoGlobalTapButExcludeProcesses: processes)
             : CATapDescription(stereoMixdownOfProcesses: processes)
         do {
-            capture = try Capture(description, advanced: advanced) { [weak self] buffer in
-                audioQueue.async { self?.player?.play(buffer) }
+            capture = try Capture(description, advanced: advanced) { [weak self] buffer, grabbed in
+                audioQueue.async { self?.player?.play(buffer, grabbed: grabbed) }
             }
             capturedProcesses = processes
             rebuildPlayer()
