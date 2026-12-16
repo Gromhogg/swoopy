@@ -1729,7 +1729,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     // "Delay: about 0.21 s" at the bottom of What you hear, while sound plays through it (see showHearDelay).
     let hearDelayLabel = NSTextField(labelWithString: "")
     private var hearDelayRow: CardRow!
-    private var hearCushion: Double?    // the cushion's part, averaged over a few seconds
+    private var hearDelay: (average: Double, shown: Double)?  // averaged over a few seconds, and what the line says
     private var hearDelayCheck = false  // the next check is coming
     // The speakers or headphones playing now (followed even while What you hear is off).
     private var outputListener: Listener?
@@ -2552,20 +2552,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     // What you hear's delay line: it shows while sound plays through the card (there's no delay to show otherwise),
     // and is checked again every half second while the window can be seen. Pictures show an example.
+    // The measured delay moves a little with each piece of sound, so it's averaged, and the line only changes once the
+    // average is clearly past the number shown (no flicking between two numbers). A big change shows at once.
     private func showHearDelay() {
-        let delay: (cushion: Double, rest: Double)?
+        let delay: Double?
         if let preview {
-            delay = preview.contains("hear-on") && !preview.contains("waiting") ? (0.06, 0.15) : nil
+            delay = preview.contains("hear-on") && !preview.contains("waiting") ? 0.21 : nil
         } else {
             delay = hear.delay
         }
         if let delay {
-            let cushion = hearCushion.map { $0 * 0.75 + delay.cushion * 0.25 } ?? delay.cushion
-            hearCushion = cushion
-            let text = String(format: "Delay: about %.2f s", cushion + delay.rest)
+            var average = delay, shown = (delay * 100).rounded() / 100
+            if let last = hearDelay, abs(delay - last.average) < 0.05 {
+                average = last.average * 0.75 + delay * 0.25
+                shown = abs(average - last.shown) < 0.008 ? last.shown : (average * 100).rounded() / 100
+            }
+            hearDelay = (average, shown)
+            let text = String(format: "Delay: about %.2f s", shown)
             if hearDelayLabel.stringValue != text { hearDelayLabel.stringValue = text }
         } else {
-            hearCushion = nil
+            hearDelay = nil
         }
         if hearDelayRow.isHidden != (delay == nil) {
             Theme.crossfade(hearCard, 0.2)
