@@ -2,14 +2,17 @@
   "name": "swoopy-pro-server",
   "private": true,
   "version": "1.0.0",
-  "description": "Swoopy Pro keys: a Cloudflare Worker that lets each key unlock one Mac.",
+  "description": "Swoopy Pro keys: a Cloudflare Worker that lets each key unlock one Mac, and sells keys through Stripe.",
   "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
-    "test": "node --test",
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "migrate": "wrangler d1 migrations apply swoopy-pro --remote"
+    "test": "node --test test/*.test.mjs",
+    "dev": "wrangler dev --env test",
+    "migrate": "wrangler d1 migrations apply swoopy-pro --remote --env ''",
+    "deploy": "npm test && npm run migrate && wrangler deploy --env ''",
+    "migrate:test": "wrangler d1 migrations apply swoopy-pro-test --remote --env test",
+    "deploy:test": "npm test && npm run migrate:test && wrangler deploy --env test",
+    "stripe-setup": "node scripts/stripe-setup.mjs"
   },
   "devDependencies": {
     "wrangler": "4.151.0"
