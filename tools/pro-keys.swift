@@ -109,6 +109,9 @@ func unhex(_ text: String) -> Data? {
 
 // A random serial number from the alphabet, each character equally likely.
 func randomSerial(_ length: Int = serialLength) -> String { String((0..<length).map { _ in alphabet[Int.random(in: 0..<alphabet.count)] }) }
+// A new key's serial number starts with a letter: keys sold through Stripe (server/src/sold.js) start with a digit, so
+// a key made here never gets the serial number of a sold one.
+func handSerial() -> String { String(alphabet.filter(\.isLetter).randomElement()!) + randomSerial(onceSerialLength - 1) }
 
 func signedMessage(_ serial: String) -> Data { Data(("PSPRO3:" + marker + serial).utf8) }
 
@@ -183,7 +186,8 @@ func issued() -> [(line: String, raw: String)] {
 
 func readSecret(_ url: URL) -> String? { readText(url).map { $0.filter { !$0.isWhitespace } }.flatMap { $0.isEmpty ? nil : $0 } }
 
-enum ServerAnswer { case used(Bool), problem(String) }
+// used: a Mac has it; sold: sold through Stripe; off: a sold key that was refunded or disputed ("refund", "dispute").
+enum ServerAnswer { case used(Bool, sold: Bool, off: String?), problem(String) }
 
 // Asks the key server whether a key was used: true or false, or why it couldn't tell ("wrong-key": the server has a
 // different secret; anything else: no answer).
@@ -201,7 +205,9 @@ func askServer(_ raw: String) -> ServerAnswer {
             result = .problem(error?.localizedDescription ?? "no answer from \(serverURL)")
             return
         }
-        if reply["ok"] as? Bool == true, let used = reply["used"] as? Bool { result = .used(used) }
+        if reply["ok"] as? Bool == true, let used = reply["used"] as? Bool {
+            result = .used(used, sold: reply["sold"] as? Bool ?? false, off: reply["off"] as? String)
+        }
         else { result = .problem(reply["error"] as? String ?? "an answer it didn't understand") }
     }.resume()
     done.wait()
@@ -278,14 +284,14 @@ case "new":
     var taken = Set(issued().compactMap { serialOf($0.raw) })
     var key = "", note = ""
     while key.isEmpty {
-        var serial = randomSerial(onceSerialLength)
-        while taken.contains(serial) { serial = randomSerial(onceSerialLength) }  // never the same serial twice
+        var serial = handSerial()
+        while taken.contains(serial) { serial = handSerial() }  // never the same serial twice
         let made = onceKey(serial: serial, secret: secret)
         guard onceWorks(made, secret: secret) else { stop("The new key didn't check out; nothing was saved.") }
         // The server should know this key and say it was never used.
         switch askServer(made) {
-        case .used(false): key = made
-        case .used(true): taken.insert(serial)  // used already (a key missing from issued.txt): make another
+        case .used(false, false, nil): key = made
+        case .used: taken.insert(serial)  // used already (a key missing from issued.txt): make another
         case .problem("wrong-key"): stop("The key server doesn't accept keys made with this Mac's server-secret.txt (it has a different secret). Nothing was saved.")
         case .problem(let reason):
             key = made
@@ -317,8 +323,10 @@ case "check":
             exit(1)
         }
         switch askServer(typed) {
-        case .used(false): print("That key works and hasn't been used yet.\(listed)")
-        case .used(true): print("That key works, but it was already used: it unlocks only the Mac that used it.\(listed)")
+        case .used(_, _, let off?):
+            print("That key was sold through Stripe and turned off (\(off == "dispute" ? "the payment was disputed" : "it was refunded")): it unlocks no Mac.")
+        case .used(false, let sold, nil): print("That key works and hasn't been used yet.\(sold ? " Sold through Stripe." : "")\(listed)")
+        case .used(true, let sold, nil): print("That key works, but it was already used: it unlocks only the Mac that used it.\(sold ? " Sold through Stripe." : "")\(listed)")
         case .problem(let reason): print("That key is good (couldn't ask the key server whether it was used: \(reason)).\(listed)")
         }
     case .signed:

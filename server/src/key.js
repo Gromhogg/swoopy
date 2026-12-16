@@ -50,7 +50,7 @@ export async function makeKey(secret, serial) {
   return group(body + (await checkPart(body)));
 }
 
-function sameText(a, b) {
+export function sameText(a, b) {
   if (a.length !== b.length) return false;
   let difference = 0;
   for (let i = 0; i < a.length; i++) difference |= a.charCodeAt(i) ^ b.charCodeAt(i);

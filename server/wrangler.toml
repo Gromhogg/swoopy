@@ -1,12 +1,27 @@
 # Swoopy Pro key server. Secrets are NOT in this file: they are stored on Cloudflare with
-# "npx wrangler secret put NAME" (see README.md): KEY_SECRET, SIGNING_KEY.
+# "npx wrangler secret put NAME" (see README.md): KEY_SECRET, SIGNING_KEY, and for selling through Stripe
+# STRIPE_WEBHOOK_SECRET, STRIPE_RESTRICTED_KEY, STRIPE_PAYMENT_LINK (scripts/stripe-setup.mjs puts these three) and
+# RESEND_API_KEY (emails the key).
+#
+# Two copies: the real one (this top part, "swoopy-pro", real money) and a test one ([env.test], "swoopy-pro-test",
+# Stripe's sandbox, its own database and its own KEY_SECRET, so its keys never unlock a real Swoopy).
+# Real: npm run deploy / npm run migrate. Test: npm run deploy:test / npm run migrate:test.
 name = "swoopy-pro"
 main = "src/index.js"
 compatibility_date = "2026-06-01"
 account_id = "ac884c4c755abc4f7ddc614c173baeca"  # the owner's Cloudflare account (not a secret)
 workers_dev = true
 
-# Which keys were used, and by which Mac (migrations/).
+# Keeps the server's one-line notes (one per Stripe message; never a key or an email address) for a few days.
+[observability]
+enabled = true
+
+[vars]
+STRIPE_MODE = "live"                            # only real payments make keys here
+EMAIL_FROM = "Swoopy <swoopy@charliesweetland.com>"  # emails start once RESEND_API_KEY is set
+SUPPORT_EMAIL = "cbsweetland@gmail.com"         # replies to the key email go here
+
+# Which keys were used, and by which Mac; which keys were sold (migrations/).
 [[d1_databases]]
 binding = "DB"
 database_name = "swoopy-pro"
@@ -17,4 +32,27 @@ migrations_dir = "migrations"
 [[ratelimits]]
 name = "RATE_LIMIT"
 namespace_id = "7301"
+simple = { limit = 10, period = 60 }
+
+[env.test]
+name = "swoopy-pro-test"
+workers_dev = true
+
+[env.test.observability]
+enabled = true
+
+[env.test.vars]
+STRIPE_MODE = "test"                            # only Stripe sandbox payments make keys here
+EMAIL_FROM = "Swoopy <swoopy@charliesweetland.com>"
+SUPPORT_EMAIL = "cbsweetland@gmail.com"
+
+[[env.test.d1_databases]]
+binding = "DB"
+database_name = "swoopy-pro-test"
+database_id = "54aada26-ec3a-4567-90fd-bf448e40d8b4"
+migrations_dir = "migrations"
+
+[[env.test.ratelimits]]
+name = "RATE_LIMIT"
+namespace_id = "7302"
 simple = { limit = 10, period = 60 }
