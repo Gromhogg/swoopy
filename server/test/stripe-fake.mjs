@@ -1,6 +1,6 @@
 // Stand-ins for Stripe and Resend in the tests: signed webhook messages like Stripe's, and a fetch that answers for
 // api.stripe.com (Checkout Sessions) and api.resend.com (emails) and remembers every call. Nothing goes online.
-export const WEBHOOK_SECRET = "whsec_test_only_not_a_real_secret";
+export const WEBHOOK_SECRET = "whsec_fake_for_tests";
 export const LINK = "plink_swoopy_pro_test";
 
 const encoder = new TextEncoder();

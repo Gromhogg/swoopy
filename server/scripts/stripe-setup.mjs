@@ -192,14 +192,17 @@ One thing to do by hand: make a restricted key on Stripe's website.
   2. Click Create secret key (or Create restricted key), and pick custom permissions (a restricted key).
   3. Name: Swoopy Pro server. Checkout Sessions: Read. Everything else: None.
   4. Create it and copy the key (it starts with rk_${live ? "live" : "test"}_).`);
-  const key = await askHidden("  5. Paste it here and press Return (it won't show): ");
-  if (!key.startsWith(`rk_${live ? "live" : "test"}_`)) {
+  const key = await askHidden("  5. Paste it here and press Return (it won't show; just Return skips it for now): ");
+  if (!key) {
+    say("  ! Skipped: without it, the thank-you page waits for Stripe's message (usually seconds) instead of asking Stripe.");
+  } else if (!key.startsWith(`rk_${live ? "live" : "test"}_`)) {
     stop(`that isn't a ${live ? "live" : "sandbox"} restricted key (it should start with rk_${live ? "live" : "test"}_), so it wasn't saved. Run this again: the rest is done.`);
+  } else {
+    const ask = (path) => fetch(`${STRIPE_API}/v1/${path}`, { headers: { Authorization: `Bearer ${key}`, "Stripe-Version": STRIPE_VERSION } });
+    if (!(await ask("checkout/sessions?limit=1")).ok) stop("that key can't read Checkout Sessions. Make it again with Checkout Sessions: Read.");
+    if ((await ask("customers?limit=1")).ok) say("  ! That key can do more than it needs (it can read customers). It works, but a key with only Checkout Sessions: Read is safer.");
+    putSecret("STRIPE_RESTRICTED_KEY", key);
   }
-  const ask = (path) => fetch(`${STRIPE_API}/v1/${path}`, { headers: { Authorization: `Bearer ${key}`, "Stripe-Version": STRIPE_VERSION } });
-  if (!(await ask("checkout/sessions?limit=1")).ok) stop("that key can't read Checkout Sessions. Make it again with Checkout Sessions: Read.");
-  if ((await ask("customers?limit=1")).ok) say("  ! That key can do more than it needs (it can read customers). It works, but a key with only Checkout Sessions: Read is safer.");
-  putSecret("STRIPE_RESTRICTED_KEY", key);
 } else {
   say("  ✓ The restricted key is already on the key server");
 }
